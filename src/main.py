@@ -43,6 +43,7 @@ from redis.asyncio.retry import Retry
 import yaml
 
 from shared.visit import NextVisitModelBase, NextVisitModelKeda
+from worker_pool import ensure_free_workers
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,11 +64,15 @@ class InstrumentConfig:
     """The name of the redis stream for this instrument (`str`)."""
     detectors: collections.abc.Sequence[int]
     """The active detectors for this instrument (sequence [`int`])."""
+    max_workers: int | None
+    """Limit of parallel workers for this instrument. `None` disables early
+    releasing of workers waiting for an image"""
 
     def __init__(self, conf, instrument):
         super().__setattr__("instrument", instrument)
         super().__setattr__("stream", conf["redis-streams"][instrument])
         super().__setattr__("detectors", self.detector_load(conf, instrument))
+        super().__setattr__("max_workers", conf.get("max-workers", {}).get(instrument))
 
     @staticmethod
     def detector_load(conf: dict, instrument: str) -> list[int]:
@@ -485,7 +490,18 @@ async def main() -> None:
                         send_info = make_fanned_out_messages(next_visit_message_updated,
                                                              instruments,
                                                              upload_test_detectors)
+                        instrument = instruments[next_visit_message_updated.instrument]
                         marker = f"{send_info.stream}:sent:{msg.topic}:{msg.partition}:{msg.offset}"
+                        if instrument.max_workers:
+                            try:
+                                if not await redis_client.exists(marker):
+                                    await ensure_free_workers(redis_client,
+                                                              instrument.stream,
+                                                              instrument.max_workers,
+                                                              next_visit_message_updated.private_sndStamp,
+                                                              len(send_info.fan_out_messages))
+                            except Exception:
+                                logging.exception("Could not check for free workers; sending anyway.")
                         await redis_stream_request(redis_client, send_info,
                                                    marker, redis_send_attempts,
                                                    redis_send_base_delay,
