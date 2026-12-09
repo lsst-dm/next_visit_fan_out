@@ -43,7 +43,7 @@ from redis.asyncio.retry import Retry
 import yaml
 
 from shared.visit import NextVisitModelBase, NextVisitModelKeda
-from worker_pool import ensure_free_workers
+from worker_pool import ensure_free_workers, idle_workers, return_unclaimed_regularly, send_to_inbox
 
 
 @dataclasses.dataclass(frozen=True)
@@ -290,6 +290,7 @@ async def redis_stream_request(
     max_attempts: int,
     base_delay: float,
     max_delay: float,
+    workers: collections.abc.Mapping[int, dict],
 ) -> None:
     """Makes a redis stream request, re-driving across transient failures.
 
@@ -312,7 +313,10 @@ async def redis_stream_request(
         Initial backoff delay (seconds).
     max_delay : `float`
         Maximum backoff delay (seconds).
+    workers : mapping [`int`, `dict`]
+        Map of workers with preloaded calibrations.
     """
+    to_workers = sum(body["detector"] in workers for body in send_info.fan_out_messages)
     attempt = 0
     while True:
         attempt += 1
@@ -327,11 +331,16 @@ async def redis_stream_request(
                         pipe.multi()
                         pipe.set(marker, 1, ex=360)
                         for body in send_info.fan_out_messages:
-                            pipe.xadd(send_info.stream, body)
+                            if worker := workers.get(body["detector"]):
+                                send_to_inbox(pipe, send_info.stream, worker, body)
+                            else:
+                                pipe.xadd(send_info.stream, body)
                         await pipe.execute()
                         logging.info("Sent %d messages for [%s]",
                                      len(send_info.fan_out_messages),
                                      marker)
+                        if workers:
+                            logging.info("%d of them went to idle workers [%s]", to_workers, marker)
                         return
                     except WatchError:
                         logging.warning("Redis WATCH failed while sending [%s], checking again",
@@ -389,6 +398,8 @@ async def main() -> None:
     redis_send_attempts = int(os.environ.get("REDIS_SEND_ATTEMPTS", 5))
     redis_send_base_delay = float(os.environ.get("REDIS_SEND_BASE_DELAY", 1))
     redis_send_max_delay = float(os.environ.get("REDIS_SEND_MAX_DELAY", 10))
+    # Send a detector to an idle worker that just did the same one.
+    detector_affinity = os.environ.get("DETECTOR_AFFINITY", "0") == "1"
 
     # kafka auth
     sasl_username = os.environ["SASL_USERNAME"]
@@ -444,6 +455,7 @@ async def main() -> None:
 
     # Define before the try so cleanup in the finally block is always safe.
     redis_client = None
+    inbox_checker = None
 
     limits = httpx.Limits(max_connections=max_outgoing)
     async with httpx.AsyncClient(limits=limits) as client:
@@ -470,6 +482,10 @@ async def main() -> None:
                 health_check_interval=redis_health_check_interval,
                 retry=Retry(NoBackoff(), 0),
             )
+
+            if detector_affinity:
+                streams = {instrument.stream for instrument in instruments.values()}
+                inbox_checker = asyncio.create_task(return_unclaimed_regularly(redis_client, streams))
 
             while True:  # run continously
                 async for msg in consumer:
@@ -502,10 +518,17 @@ async def main() -> None:
                                                               len(send_info.fan_out_messages))
                             except Exception:
                                 logging.exception("Could not check for free workers; sending anyway.")
+                        workers = {}
+                        if detector_affinity:
+                            try:
+                                workers = await idle_workers(redis_client, send_info.stream)
+                            except Exception:
+                                logging.exception("Could not look for idle workers; sending to the stream.")
                         await redis_stream_request(redis_client, send_info,
                                                    marker, redis_send_attempts,
                                                    redis_send_base_delay,
-                                                   redis_send_max_delay)
+                                                   redis_send_max_delay,
+                                                   workers)
                     except (ConnectionError, TimeoutError):
                         logging.exception("Could not submit visit to Redis, skipping.")
                     except Exception:
@@ -520,6 +543,8 @@ async def main() -> None:
         finally:
             # Stop consuming new Kafka messages first.
             await consumer.stop()
+            if inbox_checker is not None:
+                inbox_checker.cancel()
             # Close the Redis client once, on shutdown (not after construction)
             if redis_client is not None:
                 await redis_client.aclose()

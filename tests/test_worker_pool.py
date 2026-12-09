@@ -21,10 +21,11 @@
 
 import json
 import unittest
+import unittest.mock
 
 import fakeredis
 
-from worker_pool import OUT_OF_WORKERS, ensure_free_workers
+from worker_pool import OUT_OF_WORKERS, ensure_free_workers, idle_workers, return_unclaimed, send_to_inbox
 
 STREAM = "instrument:test"
 
@@ -43,6 +44,11 @@ class WorkerPoolTestCase(unittest.IsolatedAsyncioTestCase):
             entry = {"group": group, "detector": i, "sent_time": sent_time, "state": state}
             await self.redis.hset(f"{STREAM}:workers", f"{group}-{state}-{i}", json.dumps(entry))
 
+    async def add_idle_worker(self, consumer, detector):
+        """Add an idle worker's report."""
+        entry = {"state": "idle", "detector": detector, "time": 1.0}
+        await self.redis.hset(f"{STREAM}:workers", consumer, json.dumps(entry))
+
     async def queue_messages(self, count):
         """Add messages that no worker has taken yet."""
         for _ in range(count):
@@ -50,7 +56,7 @@ class WorkerPoolTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class EnsureFreeWorkersTest(WorkerPoolTestCase):
-    """Each test has room for max_workers. Each new visit adds msg_count messages."""
+    """Tests have room for max_workers. New visits add msg_count messages."""
 
     async def ensure_free_workers(self, sent_time):
         await ensure_free_workers(self.redis, STREAM, max_workers=4, sent_time=sent_time, msg_count=2)
@@ -99,9 +105,40 @@ class EnsureFreeWorkersTest(WorkerPoolTestCase):
         await self.ensure_free_workers(3.0)
         self.assertEqual(await self.released(), ["b"])
 
+    async def test_idle_workers_are_free(self):
+        await self.add_idle_worker("idle-1", detector=1)
+        await self.add_idle_worker("idle-2", detector=2)
+        await self.add_workers("a", 1.0, count=2)
+        await self.ensure_free_workers(2.0)
+        self.assertEqual(await self.released(), [])
+
     async def test_newer_visits_are_kept(self):
         # The new visit was sent before the ones already waiting.
         await self.add_workers("a", 5.0, count=2)
         await self.add_workers("b", 6.0, count=2)
         await self.ensure_free_workers(4.0)
         self.assertEqual(await self.released(), [])
+
+
+class DetectorAffinityTest(WorkerPoolTestCase):
+    async def test_idle_workers(self):
+        await self.add_idle_worker("idle-1", detector=1)
+        await self.add_idle_worker("idle-2", detector=1)
+        await self.add_idle_worker("idle-3", detector=2)
+        await self.add_workers("a", 1.0, count=1)
+        await self.add_workers("b", 1.0, count=1, state="processing")
+        workers = await idle_workers(self.redis, STREAM)
+        # One idle worker for each detector.
+        self.assertEqual(sorted(workers), [1, 2])
+        self.assertIn(workers[1]["consumer"], ["idle-1", "idle-2"])
+        self.assertEqual(workers[2]["consumer"], "idle-3")
+
+    async def test_unclaimed_message_goes_to_stream(self):
+        async with self.redis.pipeline() as pipe:
+            send_to_inbox(pipe, STREAM, {"consumer": "gone", "time": 1.0}, {"groupId": "a", "detector": 1})
+            await pipe.execute()
+        with unittest.mock.patch("worker_pool.INBOX_WAIT", 0):
+            await return_unclaimed(self.redis, STREAM)
+        self.assertEqual([fields for _, fields in await self.redis.xrange(STREAM)],
+                         [{b"groupId": b"a", b"detector": b"1"}])
+        self.assertEqual(await self.redis.exists(f"{STREAM}:inbox:gone", f"{STREAM}:inboxes"), 0)
